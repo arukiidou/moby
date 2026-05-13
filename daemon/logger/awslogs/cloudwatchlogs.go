@@ -31,20 +31,22 @@ import (
 )
 
 const (
-	name                   = "awslogs"
-	regionKey              = "awslogs-region"
-	endpointKey            = "awslogs-endpoint"
-	regionEnvKey           = "AWS_REGION"
-	logGroupKey            = "awslogs-group"
-	logStreamKey           = "awslogs-stream"
-	logCreateGroupKey      = "awslogs-create-group"
-	logCreateStreamKey     = "awslogs-create-stream"
-	datetimeFormatKey      = "awslogs-datetime-format"
-	multilinePatternKey    = "awslogs-multiline-pattern"
-	credentialsEndpointKey = "awslogs-credentials-endpoint" //nolint:gosec // G101: Potential hardcoded credentials
-	forceFlushIntervalKey  = "awslogs-force-flush-interval-seconds"
-	maxBufferedEventsKey   = "awslogs-max-buffered-events"
-	logFormatKey           = "awslogs-format"
+	name                                 = "awslogs"
+	regionKey                            = "awslogs-region"
+	endpointKey                          = "awslogs-endpoint"
+	regionEnvKey                         = "AWS_REGION"
+	logGroupKey                          = "awslogs-group"
+	logStreamKey                         = "awslogs-stream"
+	logCreateGroupKey                    = "awslogs-create-group"
+	logCreateStreamKey                   = "awslogs-create-stream"
+	datetimeFormatKey                    = "awslogs-datetime-format"
+	multilinePatternKey                  = "awslogs-multiline-pattern"
+	credentialsEndpointKey               = "awslogs-credentials-endpoint" //nolint:gosec // G101: Potential hardcoded credentials
+	forceFlushIntervalKey                = "awslogs-force-flush-interval-seconds"
+	maxBufferedEventsKey                 = "awslogs-max-buffered-events"
+	logFormatKey                         = "awslogs-format"
+	logAttributeDeploymentEnvironmentKey = "awslogs-deployment-environment"
+	logAttributeServiceNameKey           = "awslogs-service-name"
 
 	defaultForceFlushInterval = 5 * time.Second
 	defaultMaxBufferedEvents  = 4096
@@ -66,6 +68,10 @@ const (
 	// See: https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Embedded_Metric_Format_Specification.html
 	logsFormatHeader = "x-amzn-logs-format"
 	jsonEmfLogFormat = "json/emf"
+
+	// See: https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/adding-your-own-related-telemetry.html#custom-related-telemetry-keyattributes
+	EntityServiceName           = "Service"
+	EntityDeploymentEnvironment = "DeploymentEnvironment"
 )
 
 type logStream struct {
@@ -81,16 +87,21 @@ type logStream struct {
 	closed   atomic.Bool
 
 	sequenceToken *string
+
+	logAttributeDeploymentEnvironment string
+	logAttributeServiceName           string
 }
 
 type logStreamConfig struct {
-	logStreamName      string
-	logGroupName       string
-	logCreateGroup     bool
-	logCreateStream    bool
-	forceFlushInterval time.Duration
-	maxBufferedEvents  int
-	multilinePattern   *regexp.Regexp
+	logStreamName                     string
+	logGroupName                      string
+	logCreateGroup                    bool
+	logCreateStream                   bool
+	forceFlushInterval                time.Duration
+	maxBufferedEvents                 int
+	multilinePattern                  *regexp.Regexp
+	logAttributeDeploymentEnvironment string
+	logAttributeServiceName           string
 }
 
 var _ logger.SizedLogger = &logStream{}
@@ -142,14 +153,16 @@ func New(info logger.Info) (logger.Logger, error) {
 	logNonBlocking := info.Config["mode"] == "non-blocking"
 
 	containerStream := &logStream{
-		logStreamName:      containerStreamConfig.logStreamName,
-		logGroupName:       containerStreamConfig.logGroupName,
-		logCreateGroup:     containerStreamConfig.logCreateGroup,
-		logCreateStream:    containerStreamConfig.logCreateStream,
-		forceFlushInterval: containerStreamConfig.forceFlushInterval,
-		multilinePattern:   containerStreamConfig.multilinePattern,
-		client:             client,
-		messages:           loggerutils.NewMessageQueue(containerStreamConfig.maxBufferedEvents),
+		logStreamName:                     containerStreamConfig.logStreamName,
+		logGroupName:                      containerStreamConfig.logGroupName,
+		logCreateGroup:                    containerStreamConfig.logCreateGroup,
+		logCreateStream:                   containerStreamConfig.logCreateStream,
+		forceFlushInterval:                containerStreamConfig.forceFlushInterval,
+		multilinePattern:                  containerStreamConfig.multilinePattern,
+		client:                            client,
+		messages:                          loggerutils.NewMessageQueue(containerStreamConfig.maxBufferedEvents),
+		logAttributeDeploymentEnvironment: containerStreamConfig.logAttributeDeploymentEnvironment,
+		logAttributeServiceName:           containerStreamConfig.logAttributeServiceName,
 	}
 
 	creationDone := make(chan bool)
@@ -236,13 +249,15 @@ func newStreamConfig(info logger.Info) (*logStreamConfig, error) {
 	}
 
 	containerStreamConfig := &logStreamConfig{
-		logStreamName:      logStreamName,
-		logGroupName:       logGroupName,
-		logCreateGroup:     logCreateGroup,
-		logCreateStream:    logCreateStream,
-		forceFlushInterval: forceFlushInterval,
-		maxBufferedEvents:  maxBufferedEvents,
-		multilinePattern:   multilinePattern,
+		logStreamName:                     logStreamName,
+		logGroupName:                      logGroupName,
+		logCreateGroup:                    logCreateGroup,
+		logCreateStream:                   logCreateStream,
+		forceFlushInterval:                forceFlushInterval,
+		maxBufferedEvents:                 maxBufferedEvents,
+		multilinePattern:                  multilinePattern,
+		logAttributeDeploymentEnvironment: info.Config[logAttributeDeploymentEnvironmentKey],
+		logAttributeServiceName:           info.Config[logAttributeServiceNameKey],
 	}
 
 	return containerStreamConfig, nil
@@ -700,12 +715,25 @@ func (l *logStream) publishBatch(batch *eventBatch) {
 
 // putLogEvents wraps the PutLogEvents API
 func (l *logStream) putLogEvents(events []types.InputLogEvent, sequenceToken *string) (*string, error) {
+
+	serviceKeyAttr := map[string]string{}
+	if l.logAttributeDeploymentEnvironment != "" {
+		serviceKeyAttr[l.logAttributeDeploymentEnvironment] = l.logAttributeDeploymentEnvironment
+	}
+	if l.logAttributeServiceName != "" {
+		serviceKeyAttr[l.logAttributeServiceName] = l.logAttributeServiceName
+	}
+
 	input := &cloudwatchlogs.PutLogEventsInput{
 		LogEvents:     events,
 		SequenceToken: sequenceToken,
 		LogGroupName:  aws.String(l.logGroupName),
 		LogStreamName: aws.String(l.logStreamName),
 	}
+	if len(serviceKeyAttr) > 0 {
+		input.Entity.KeyAttributes = serviceKeyAttr
+	}
+
 	resp, err := l.client.PutLogEvents(context.TODO(), input)
 	if err != nil {
 		var apiErr smithy.APIError
@@ -742,6 +770,8 @@ func ValidateLogOpt(cfg map[string]string) error {
 		case forceFlushIntervalKey:
 		case maxBufferedEventsKey:
 		case logFormatKey:
+		case logAttributeDeploymentEnvironmentKey:
+		case logAttributeServiceNameKey:
 		default:
 			return fmt.Errorf("unknown log opt '%s' for %s log driver", key, name)
 		}
